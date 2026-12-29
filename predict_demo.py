@@ -524,7 +524,7 @@ def _fit_six_circle_lattice(circles):
     return None
 
 
-def _extract_grid_from_mask(binary_mask, delta, w, h, pad, peak, allow_hollow_placeholders=False):
+def _extract_grid_from_mask(binary_mask, delta, w, h, pad, peak, allow_hollow_placeholders=False, require_six_lattice=False):
     fg_frac = float(binary_mask[pad:-pad, pad:-pad].mean())
     if not 0.0003 <= fg_frac <= 0.35:
         return None
@@ -604,6 +604,8 @@ def _extract_grid_from_mask(binary_mask, delta, w, h, pad, peak, allow_hollow_pl
         lattice = _fit_six_circle_lattice(circles)
         if lattice is not None:
             return lattice
+    if require_six_lattice:
+        return None
 
     if len(dots) > 12:
         return None
@@ -792,6 +794,16 @@ def _robust_cell_fallback(image):
                         if active is not None:
                             return _render_cell(active)
                 else:
+                    # 暗底先尝试识别黑底白字+白边空心占位圈的完整 6 圆点阵，未命中再走传统填洞粉笔通道。
+                    for factor in (0.16, 0.28):
+                        thresh_ring = max(12.0, 4.0 * sigma, factor * peak)
+                        mask_ring = _strip_grid_lines(delta > thresh_ring)
+                        active = _extract_grid_from_mask(
+                            mask_ring, delta, w, h, pad, peak,
+                            allow_hollow_placeholders=True, require_six_lattice=True,
+                        )
+                        if active is not None:
+                            return _render_cell(active)
                     thresh = max(12.0, min(4.5 * sigma, 0.45 * peak))
                     mask = _strip_grid_lines(delta > thresh)
                     filled = ndimage.binary_fill_holes(mask)
