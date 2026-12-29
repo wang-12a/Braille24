@@ -768,8 +768,9 @@ def _robust_cell_fallback(image):
     inner = gray[pad:-pad, pad:-pad]
     chroma_inner = np.ptp(arr[pad:-pad, pad:-pad], axis=2)
 
-    # 路径 A：暗底（黑板/夜间截屏）或亮底（白纸/带空心占位圈图）的灰度对比提取。
-    if float(chroma_inner.mean()) <= 45.0 and float(chroma_inner.std()) <= 25.0:
+    # 路径 A：暗底（黑板/深绿黑板/夜间截屏）或亮底（白纸/带空心占位圈图）的灰度对比提取；
+    # 均匀单色绿/蓝黑板允许较高平均彩度，只要彩度标准差 <= 25 即可排除多色杂乱插图。
+    if float(chroma_inner.mean()) <= 95.0 and float(chroma_inner.std()) <= 25.0:
         bg = float(np.median(inner))
         mad = float(np.median(np.abs(inner - bg)))
         sigma = max(1.4826 * mad, 3.0)
