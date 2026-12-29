@@ -332,16 +332,518 @@ def _outlined_grid(image):
     return _render_cell(tone < 110)
 
 
+# 按点阵自身拓扑结构（列数、行数与点距）映射到 3×2 网格，不依赖外圈留白和画幅比例。
+def _dots_to_active_grid(dots):
+    if not 1 <= len(dots) <= 6:
+        return None
+    xs, ys, ds = np.asarray(dots).T
+    d_med = float(np.median(ds))
+    if ds.max() > 1.55 * ds.min():
+        return None
+    cols = _axis_positions(xs, 0.35 * d_med)
+    rows = _axis_positions(ys, 0.35 * d_med)
+    if len(cols) > 2 or len(rows) > 3:
+        return None
+    occupied = {
+        (int(np.argmin(np.abs(cols - x))), int(np.argmin(np.abs(rows - y))))
+        for x, y, _ in dots
+    }
+    if len(occupied) != len(dots):
+        return None
+
+    # 细点粉笔的 1 倍点距可达 3–4.5 倍点径，因此隔行 2 倍点距（如 X/M/U/K）须放宽至 9.5 倍点径。
+    col_gap = float(np.diff(cols)[0]) if len(cols) == 2 else None
+    if col_gap is not None and not 1.05 * d_med <= col_gap <= 4.8 * d_med:
+        return None
+    row_gaps = np.diff(rows)
+    if len(rows) == 3:
+        if np.any((row_gaps < 1.05 * d_med) | (row_gaps > 4.8 * d_med)) or row_gaps.max() > 1.45 * row_gaps.min():
+            return None
+        if col_gap is not None and not 0.55 * col_gap <= float(np.median(row_gaps)) <= 1.65 * col_gap:
+            return None
+    elif len(rows) == 2:
+        row_dy = float(row_gaps[0])
+        if not 1.05 * d_med <= row_dy <= 9.5 * d_med:
+            return None
+        if col_gap is not None and not 0.55 * col_gap <= row_dy <= 2.75 * col_gap:
+            return None
+
+    active = np.zeros((3, 2), dtype=bool)
+    if len(cols) == 2 and len(rows) == 3:
+        for x, y, _ in dots:
+            active[int(np.argmin(np.abs(rows - y))), int(np.argmin(np.abs(cols - x)))] = True
+    elif len(cols) == 2 and len(rows) == 2:
+        # 英文 a–z 中，两列两行若行距约等于 2 倍列距则必为首末行 (0,2)，否则必为前两行 (0,1)。
+        row_dy = float(rows[1] - rows[0])
+        row_map = (0, 2) if row_dy > 1.45 * col_gap else (0, 1)
+        for x, y, _ in dots:
+            active[row_map[int(np.argmin(np.abs(rows - y)))], int(np.argmin(np.abs(cols - x)))] = True
+    elif len(cols) == 2 and len(rows) == 1:
+        # 英文 a–z 中仅字母 C (1,4) 为两列单行。
+        active[0, 0] = active[0, 1] = True
+    elif len(cols) == 1 and len(rows) == 3:
+        # 英文 a–z 中仅字母 L (1,2,3) 为单列三行。
+        active[:, 0] = True
+    elif len(cols) == 1 and len(rows) == 2:
+        # 英文 a–z 中单列两行仅有 B (1,2) 与 K (1,3)，由纵间距与点径比区分相邻或隔行。
+        row_dy = float(rows[1] - rows[0])
+        if row_dy / d_med > 3.05:
+            active[0, 0] = active[2, 0] = True
+        else:
+            active[0, 0] = active[1, 0] = True
+    elif len(cols) == 1 and len(rows) == 1:
+        # 英文 a–z 中仅字母 A (1) 为单点。
+        active[0, 0] = True
+    else:
+        return None
+    return active
+
+
+# 从候选圆点中聚类提取最紧凑、尺寸一致的单个盲文点阵簇，自动隔离角落图标/按钮等无关元素。
+def _select_braille_cluster(candidates, clutter_boxes):
+    if not candidates:
+        return None
+    n = len(candidates)
+
+    def has_in_cell_clutter(comp):
+        # 若盲文单元自身近邻范围内存在未闭合的残缺圈/杂物，则不能忽略它，防止把非法 5 点误降级成合法 4 点。
+        xs = [c[0] for c in comp]
+        ys = [c[1] for c in comp]
+        d_med = float(np.median([c[2] for c in comp]))
+        margin = max(2.5 * d_med, 0.35 * max(max(xs) - min(xs), max(ys) - min(ys), d_med))
+        x0, x1 = min(xs) - margin, max(xs) + margin
+        y0, y1 = min(ys) - margin, max(ys) + margin
+        return any(x0 <= cx <= x1 and y0 <= cy <= y1 for cx, cy in clutter_boxes)
+
+    # 先用大半径（兼容细点粉笔的隔行大点距），若因远方印刷字符/图标混入导致失效，再逐步收紧半径剥离紧凑点阵簇。
+    for radius_scale, size_ratio in ((10.5, 1.6), (4.5, 1.45), (2.8, 1.35)):
+        visited = [False] * n
+        clusters = []
+        for i in range(n):
+            if visited[i]:
+                continue
+            stack = [i]
+            visited[i] = True
+            comp = []
+            while stack:
+                u = stack.pop()
+                comp.append(candidates[u])
+                ux, uy, ud, _ = candidates[u]
+                for v in range(n):
+                    if visited[v]:
+                        continue
+                    vx, vy, vd, _ = candidates[v]
+                    if max(ud, vd) <= size_ratio * min(ud, vd) and np.hypot(ux - vx, uy - vy) <= radius_scale * max(ud, vd):
+                        visited[v] = True
+                        stack.append(v)
+            clusters.append(comp)
+
+        valid_multi = []
+        for comp in clusters:
+            if 2 <= len(comp) <= 6 and not has_in_cell_clutter(comp):
+                grid = _dots_to_active_grid([(x, y, d) for x, y, d, _ in comp])
+                if grid is not None and _english_cell(grid):
+                    valid_multi.append((len(comp), grid))
+        if valid_multi:
+            valid_multi.sort(key=lambda item: item[0], reverse=True)
+            return valid_multi[0][1]
+
+    if len(candidates) == 1 and len(clutter_boxes) <= 2 and not has_in_cell_clutter(candidates):
+        x0, y0, d0, pk0 = candidates[0]
+        if d0 >= 7.0 and pk0 >= 20.0:
+            return _dots_to_active_grid([(x0, y0, d0)])
+    return None
+
+
+# 若检测到完整的 6 圆点阵（实心有效点 + 空心占位圈，允许轻微倾斜），直接按 2D 网格几何映射为 3×2 布尔矩阵。
+def _fit_six_circle_lattice(circles):
+    """Fit 6 solid+hollow circles into a 3x2 Braille lattice, tolerating slight tilt."""
+    if len(circles) < 6:
+        return None
+    # 聚类：将尺寸一致且间距相近的圆聚成簇，避开上下方印刷字母或角落杂物。
+    n = len(circles)
+    visited = [False] * n
+    clusters = []
+    for i in range(n):
+        if visited[i]:
+            continue
+        stack = [i]
+        visited[i] = True
+        comp = []
+        while stack:
+            u = stack.pop()
+            comp.append(circles[u])
+            ux, uy, ud, _ = circles[u]
+            for v in range(n):
+                if visited[v]:
+                    continue
+                vx, vy, vd, _ = circles[v]
+                if max(ud, vd) <= 1.55 * min(ud, vd) and np.hypot(ux - vx, uy - vy) <= 4.5 * max(ud, vd):
+                    visited[v] = True
+                    stack.append(v)
+        clusters.append(comp)
+
+    for comp in sorted(clusters, key=len, reverse=True):
+        if len(comp) != 6:
+            continue
+        arr = np.array(sorted(comp, key=lambda c: c[1]), dtype=float).reshape(3, 2, 4)
+        arr = np.array([row[row[:, 0].argsort()] for row in arr], dtype=float)
+        x, y, d, solid = arr.transpose(2, 0, 1)
+        d_med = float(np.median(d))
+        if d.max() > 1.45 * d.min():
+            continue
+        active = solid > 0.5
+        if not 1 <= int(active.sum()) <= 5 or not _english_cell(active):
+            continue
+
+        # 2D 向量几何校验：同时兼容正向与轻微倾斜（±15° 内）的 3×2 盲文单元。
+        row_vecs = np.stack([x[:, 1] - x[:, 0], y[:, 1] - y[:, 0]], axis=1)
+        col_vecs = np.stack([(x[1:, :] - x[:-1, :]).ravel(), (y[1:, :] - y[:-1, :]).ravel()], axis=1)
+        row_lens = np.linalg.norm(row_vecs, axis=1)
+        col_lens = np.linalg.norm(col_vecs, axis=1)
+        mean_row = row_vecs.mean(axis=0)
+        mean_col = col_vecs.mean(axis=0)
+        l_row = float(np.linalg.norm(mean_row))
+        l_col = float(np.linalg.norm(mean_col))
+        if min(l_row, l_col) < 1.05 * d_med or max(l_row, l_col) > 3.6 * d_med:
+            continue
+        if not 0.65 * l_row <= l_col <= 1.55 * l_row:
+            continue
+        if row_lens.max() > 1.35 * row_lens.min() or col_lens.max() > 1.35 * col_lens.min():
+            continue
+        if np.linalg.norm(row_vecs - mean_row, axis=1).max() > 0.30 * l_row:
+            continue
+        if np.linalg.norm(col_vecs - mean_col, axis=1).max() > 0.30 * l_col:
+            continue
+        if abs(mean_row[1]) > 0.35 * abs(mean_row[0]) or abs(mean_col[0]) > 0.35 * abs(mean_col[1]):
+            continue
+        cos_ang = abs(float(np.dot(mean_row, mean_col))) / (l_row * l_col)
+        if cos_ang > 0.25:
+            continue
+        return active
+    return None
+
+
+def _extract_grid_from_mask(binary_mask, delta, w, h, pad, peak, allow_hollow_placeholders=False):
+    fg_frac = float(binary_mask[pad:-pad, pad:-pad].mean())
+    if not 0.0003 <= fg_frac <= 0.35:
+        return None
+    labels, count = ndimage.label(binary_mask, structure=np.ones((3, 3)))
+    if count == 0 or count > 40:
+        return None
+
+    dots = []
+    hollow_rings = []
+    clutter_boxes = []
+    single_dot_ok = []
+    min_area = max(9, int(w * h * 0.00012))
+    max_side = 0.45 * min(w, h)
+    for idx, sl in enumerate(ndimage.find_objects(labels), 1):
+        if sl is None:
+            continue
+        ys, xs = sl
+        bh, bw = ys.stop - ys.start, xs.stop - xs.start
+        if ys.start <= 1 or xs.start <= 1 or ys.stop >= h - 1 or xs.stop >= w - 1:
+            continue
+        blob = labels[sl] == idx
+        area = int(blob.sum())
+        if area < min_area:
+            continue
+        cx, cy = (xs.start + xs.stop - 1) / 2, (ys.start + ys.stop - 1) / 2
+        fill = area / (bw * bh)
+
+        if allow_hollow_placeholders:
+            # 区分实心有效点与空心占位圈，防止把空心占位圈误填实成实心黑点。
+            cy0, cy1 = bh // 3, max(bh // 3 + 1, bh - bh // 3)
+            cx0, cx1 = bw // 3, max(bw // 3 + 1, bw - bw // 3)
+            core_fg = float(blob[cy0:cy1, cx0:cx1].mean())
+            core_delta = float(np.median(delta[sl][cy0:cy1, cx0:cx1]))
+            fill_hole = float(ndimage.binary_fill_holes(blob).mean())
+            is_hollow_ring = (
+                min(bw, bh) >= 6
+                and max(bw, bh) <= max_side
+                and 0.68 <= bw / bh <= 1.45
+                and fill_hole >= 0.62
+                and (fill_hole - fill) >= 0.18
+                and core_fg <= 0.25
+                and core_delta < 0.22 * peak
+            )
+            if is_hollow_ring:
+                hollow_rings.append((cx, cy, (bw + bh) / 2, 0.0))
+                continue
+            is_dot = (
+                min(bw, bh) >= 5
+                and max(bw, bh) <= max_side
+                and 0.55 <= bw / bh <= 1.80
+                and 0.52 <= fill <= 0.98
+                and (core_fg >= 0.40 or core_delta >= 0.22 * peak)
+            )
+        else:
+            is_dot = (
+                min(bw, bh) >= 5
+                and max(bw, bh) <= max_side
+                and 0.55 <= bw / bh <= 1.80
+                and 0.42 <= fill <= 0.98
+            )
+
+        if not is_dot:
+            # 实心点模式（亮底/均匀彩底）下，薄笔画印刷字母或其 2–3px 细弧残片不应被当作残缺实心点而阻断识别。
+            is_thin_caption = allow_hollow_placeholders and (
+                (fill < 0.40 and core_fg < 0.25) or min(bw, bh) <= 3
+            )
+            if not is_thin_caption:
+                clutter_boxes.append((cx, cy))
+                if len(clutter_boxes) > 8:
+                    return None
+            continue
+        dots.append((cx, cy, (bw + bh) / 2, float(delta[sl][blob].max())))
+        single_dot_ok.append(0.72 <= bw / bh <= 1.38 and fill >= 0.62)
+
+    if allow_hollow_placeholders and hollow_rings and len(dots) + len(hollow_rings) >= 6:
+        circles = [(x, y, d, 1.0) for x, y, d, _ in dots] + hollow_rings
+        lattice = _fit_six_circle_lattice(circles)
+        if lattice is not None:
+            return lattice
+
+    if len(dots) > 12:
+        return None
+    if len(dots) == 1 and not single_dot_ok[0]:
+        return None
+    return _select_braille_cluster(dots, clutter_boxes)
+
+
+def _has_long_run(line, min_len):
+    if int(line.sum()) < min_len:
+        return False
+    padded = np.concatenate(([False], line, [False]))
+    diff = np.diff(padded.astype(np.int8))
+    starts = np.flatnonzero(diff == 1)
+    ends = np.flatnonzero(diff == -1)
+    return bool(len(starts) and (ends - starts).max() >= min_len)
+
+
+def _strip_grid_lines(mask):
+    # 仅清除真正连续贯穿 >=55% 宽/高的表格线或分割线，避免把紧裁切画面中并排的两个圆点拦腰切断。
+    h, w = mask.shape
+    row_lines = np.array([_has_long_run(mask[r, :], int(0.55 * w)) for r in range(h)], dtype=bool)
+    col_lines = np.array([_has_long_run(mask[:, c], int(0.55 * h)) for c in range(w)], dtype=bool)
+    if row_lines.any():
+        mask[ndimage.binary_dilation(row_lines, iterations=1), :] = False
+    if col_lines.any():
+        mask[:, ndimage.binary_dilation(col_lines, iterations=1)] = False
+    return mask
+
+
+# 手绘 6 位点阵提取：专用于黑板粉笔/白板手写实拍图（同时画出了 1–5 个涂满实心圆与 1–5 个空心圆，允许轻微手绘不规则与透视倾斜）。
+def _handdrawn_six_slot_fallback(gray, pad, w, h):
+    inner = gray[pad:-pad, pad:-pad]
+    bg = float(np.median(inner))
+    if not (bg < 115.0 or bg > 140.0):
+        return None
+    is_bright = bg > 140.0
+    delta = (bg - gray) if is_bright else (gray - bg)
+    peak = float(np.percentile(delta[pad:-pad, pad:-pad], 99.99))
+    if peak < 35.0:
+        return None
+
+    mad = float(np.median(np.abs(inner - bg)))
+    sigma = max(1.4826 * mad, 3.0)
+    thresh = max(18.0, min(4.5 * sigma, 0.45 * peak)) if not is_bright else max(18.0, 4.0 * sigma, 0.25 * peak)
+    mask = _strip_grid_lines(delta > thresh)
+    fg_frac = float(mask[pad:-pad, pad:-pad].mean())
+    if not 0.008 <= fg_frac <= 0.30:
+        return None
+
+    closed = ndimage.binary_closing(mask, structure=np.ones((3, 3)), iterations=2)
+    labels, count = ndimage.label(closed, structure=np.ones((3, 3)))
+    if count < 6 or count > 60:
+        return None
+
+    min_side = max(10, int(0.04 * min(w, h)))
+    max_side = 0.48 * min(w, h)
+    marks = []
+    for idx, sl in enumerate(ndimage.find_objects(labels), 1):
+        if sl is None:
+            continue
+        ys, xs = sl
+        bh, bw = ys.stop - ys.start, xs.stop - xs.start
+        if ys.start <= 1 or xs.start <= 1 or ys.stop >= h - 1 or xs.stop >= w - 1:
+            continue
+        if min(bw, bh) < min_side or max(bw, bh) > max_side or not (0.38 <= bw / bh <= 2.20):
+            continue
+        blob = labels[sl] == idx
+        filled = ndimage.binary_fill_holes(blob)
+        raw_blob = mask[sl] & filled
+        raw_fill = float(raw_blob.mean())
+        hole_fill = float(filled.mean())
+        cy0, cy1 = bh // 3, max(bh // 3 + 1, bh - bh // 3)
+        cx0, cx1 = bw // 3, max(bw // 3 + 1, bw - bw // 3)
+        core_raw = float(raw_blob[cy0:cy1, cx0:cx1].mean())
+        core_d = float(np.median(delta[sl][cy0:cy1, cx0:cx1]))
+        cx, cy = (xs.start + xs.stop - 1) / 2, (ys.start + ys.stop - 1) / 2
+        d_eff = float(np.sqrt(bw * bh))
+
+        is_solid = raw_fill >= 0.45 and core_raw >= 0.65 and core_d >= 0.45 * peak
+        q_y, q_x = max(2, bh // 4), max(2, bw // 4)
+        four_sides = bool(
+            blob[:q_y, :].any()
+            and blob[bh - q_y :, :].any()
+            and blob[:, :q_x].any()
+            and blob[:, bw - q_x :].any()
+        )
+        is_hollow = (
+            0.10 <= raw_fill <= 0.48
+            and core_raw <= 0.18
+            and core_d <= 0.28 * peak
+            and (hole_fill >= 0.50 or four_sides)
+        )
+        if is_solid:
+            marks.append((cx, cy, d_eff, 1.0, core_raw, core_d))
+        elif is_hollow:
+            marks.append((cx, cy, d_eff, 0.0, core_raw, core_d))
+
+    if len(marks) != 6:
+        return None
+    solids = [m for m in marks if m[3] > 0.5]
+    hollows = [m for m in marks if m[3] < 0.5]
+    if not (1 <= len(solids) <= 5 and 1 <= len(hollows) <= 5):
+        return None
+    # 要求实心涂满点与空心占位圈的中心对比度存在清晰双峰断层，防止把普通线条误判为手绘点阵。
+    min_solid_raw = min(m[4] for m in solids)
+    max_hollow_raw = max(m[4] for m in hollows)
+    min_solid_d = min(m[5] for m in solids)
+    max_hollow_d = max(m[5] for m in hollows)
+    if (min_solid_raw - max_hollow_raw) < 0.50 or min_solid_d < 2.0 * max(10.0, max_hollow_d):
+        return None
+
+    arr = np.array(sorted(marks, key=lambda m: m[1]), dtype=float).reshape(3, 2, 6)
+    arr = np.array([row[row[:, 0].argsort()] for row in arr], dtype=float)
+    x, y, d_eff, solid = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2], arr[:, :, 3]
+    d_med = float(np.median(d_eff))
+    if d_eff.max() > 2.6 * d_eff.min():
+        return None
+
+    active = solid > 0.5
+    if not _english_cell(active):
+        return None
+
+    row_vecs = np.stack([x[:, 1] - x[:, 0], y[:, 1] - y[:, 0]], axis=1)
+    col_vecs = np.stack([(x[1:, :] - x[:-1, :]).ravel(), (y[1:, :] - y[:-1, :]).ravel()], axis=1)
+    if np.any(row_vecs[:, 0] <= 0) or np.any(col_vecs[:, 1] <= 0):
+        return None
+    if np.any(np.abs(row_vecs[:, 1]) > 0.45 * row_vecs[:, 0]):
+        return None
+    if np.any(np.abs(col_vecs[:, 0]) > 0.45 * col_vecs[:, 1]):
+        return None
+    row_lens = np.linalg.norm(row_vecs, axis=1)
+    col_lens = np.linalg.norm(col_vecs, axis=1)
+    mean_row = row_vecs.mean(axis=0)
+    mean_col = col_vecs.mean(axis=0)
+    l_row = float(np.linalg.norm(mean_row))
+    l_col = float(np.linalg.norm(mean_col))
+    if min(l_row, l_col) < 0.85 * d_med or max(l_row, l_col) > 4.5 * d_med:
+        return None
+    if not 0.55 * l_row <= l_col <= 2.10 * l_row:
+        return None
+    if row_lens.max() > 1.65 * row_lens.min() or col_lens.max() > 1.75 * col_lens.min():
+        return None
+    cos_ang = abs(float(np.dot(mean_row, mean_col))) / (l_row * l_col)
+    if cos_ang > 0.35:
+        return None
+    return _render_cell(active)
+
+
+# 通用鲁棒单字点阵提取：背景中位数+MAD 抗干扰分割 + 空心占位圈区分 + 均匀彩底 RGB 距离分支。
+def _robust_cell_fallback(image):
+    """Extract a single English Braille cell invariant to wide margins, hollow rings, uniform color bg, and inversion."""
+    rgb = image.convert("RGB")
+    rgb.thumbnail((768, 768), Image.Resampling.LANCZOS)
+    w, h = rgb.size
+    if min(w, h) < 36 or not 0.25 <= w / h <= 4.0:
+        return None
+
+    arr = np.asarray(rgb, dtype=np.float32)
+    gray = arr.mean(axis=2)
+    pad = max(3, min(w, h) // 32)
+    inner = gray[pad:-pad, pad:-pad]
+    chroma_inner = np.ptp(arr[pad:-pad, pad:-pad], axis=2)
+
+    # 路径 A：暗底（黑板/夜间截屏）或亮底（白纸/带空心占位圈图）的灰度对比提取。
+    if float(chroma_inner.mean()) <= 45.0 and float(chroma_inner.std()) <= 25.0:
+        bg = float(np.median(inner))
+        mad = float(np.median(np.abs(inner - bg)))
+        sigma = max(1.4826 * mad, 3.0)
+        if bg < 105.0 or bg > 150.0:
+            is_bright = bg > 150.0
+            delta = (bg - gray) if is_bright else (gray - bg)
+            peak = float(np.percentile(delta[pad:-pad, pad:-pad], 99.99))
+            if peak >= 18.0:
+                if is_bright:
+                    # 亮底优先保留空心环结构，先用较敏阈值检测完整的 6 圆点阵（含浅灰占位圈），再试标准阈值。
+                    for factor in (0.16, 0.35):
+                        thresh = max(12.0, 4.5 * sigma, factor * peak)
+                        mask = _strip_grid_lines(delta > thresh)
+                        active = _extract_grid_from_mask(
+                            mask, delta, w, h, pad, peak, allow_hollow_placeholders=True
+                        )
+                        if active is not None:
+                            return _render_cell(active)
+                else:
+                    thresh = max(12.0, min(4.5 * sigma, 0.45 * peak))
+                    mask = _strip_grid_lines(delta > thresh)
+                    filled = ndimage.binary_fill_holes(mask)
+                    active = _extract_grid_from_mask(filled, delta, w, h, pad, peak)
+                    if active is None:
+                        iters = 1 if min(w, h) < 120 else (3 if min(w, h) >= 320 else 2)
+                        closed = ndimage.binary_fill_holes(
+                            ndimage.binary_closing(mask, structure=np.ones((3, 3)), iterations=iters)
+                        )
+                        active = _extract_grid_from_mask(closed, delta, w, h, pad, peak)
+                    if active is not None:
+                        return _render_cell(active)
+        # 路径 A2：手绘黑板/白板 6 位点阵（同时含实心涂满圆与空心占位圈，允许透视倾斜与手绘形状差异）。
+        handdrawn = _handdrawn_six_slot_fallback(gray, pad, w, h)
+        if handdrawn is not None:
+            return handdrawn
+
+    # 路径 B：均匀纯色/彩色背景（如蓝底 3D 彩球）的 RGB 欧氏距离提取，严格要求背景高度均匀以拒识杂乱插图。
+    inner_rgb = arr[pad:-pad, pad:-pad]
+    med_rgb = np.median(inner_rgb.reshape(-1, 3), axis=0)
+    dist = np.linalg.norm(arr - med_rgb, axis=2)
+    dist_inner = dist[pad:-pad, pad:-pad]
+    bg_p50 = float(np.percentile(dist_inner, 50))
+    bg_p65 = float(np.percentile(dist_inner, 65))
+    peak_dist = float(np.percentile(dist_inner, 99.9))
+    if bg_p50 < 10.0 and bg_p65 < 18.0 and peak_dist >= 45.0:
+        sigma_d = max(1.4826 * float(np.median(np.abs(dist_inner - bg_p50))), 3.0)
+        thresh_d = max(25.0, 4.5 * sigma_d, 0.28 * peak_dist)
+        mask_d = _strip_grid_lines(dist > thresh_d)
+        active = _extract_grid_from_mask(
+            mask_d, dist, w, h, pad, peak_dist, allow_hollow_placeholders=True
+        )
+        if active is None:
+            # 3D 彩球在亮斑与暗影过渡带可能与背景色短暂重合，做 1 步闭运算将球体与其自身阴影重新合并。
+            closed_d = ndimage.binary_closing(mask_d, structure=np.ones((3, 3)), iterations=1)
+            active = _extract_grid_from_mask(
+                closed_d, dist, w, h, pad, peak_dist, allow_hollow_placeholders=True
+            )
+        if active is not None:
+            return _render_cell(active)
+    return None
+
+
 # image 是输入的 PIL 图。返回 (要替换的卡片或 None, 是否通过结构筛查)。
 def prepare_input(image):
     # card 是重新画出的单字图，valid 表示结构通过；原生小图通过时不一定需要 card。
     card, valid = _prepare_standard(image)
     if valid or image.size == (28,28):
         return card,valid
-    # 大图正常检查失败才试深色点和轮廓点两种补救，识别出卡片才算通过。
+    # 大图正常检查失败才试深色点、轮廓点和通用鲁棒点阵提取，识别出卡片才算通过。
     card = _clean_dark_cell(image)
     if card is None:
         card = _outlined_grid(image)
+    if card is None:
+        card = _robust_cell_fallback(image)
     return card,card is not None
 
 
