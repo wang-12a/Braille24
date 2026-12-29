@@ -524,6 +524,73 @@ def _fit_six_circle_lattice(circles):
     return None
 
 
+# 若检测到 6 个大小分明的实心圆（大圆=有效点，小圆=占位点，如 3D 铜球或带框大/小点图），按直径双峰断层映射 3×2 网格。
+def _fit_six_circle_size_lattice(dots):
+    if len(dots) < 6:
+        return None
+    # 先按空间距离把相近的 6 个圆聚为一簇（跳过外围杂物），不限制尺寸比以便同时包含大小点。
+    n = len(dots)
+    visited = [False] * n
+    clusters = []
+    for i in range(n):
+        if visited[i]:
+            continue
+        stack = [i]
+        visited[i] = True
+        comp = []
+        while stack:
+            u = stack.pop()
+            comp.append(dots[u])
+            ux, uy, ud, _ = dots[u]
+            for v in range(n):
+                if visited[v]:
+                    continue
+                vx, vy, vd, _ = dots[v]
+                if max(ud, vd) <= 3.0 * min(ud, vd) and np.hypot(ux - vx, uy - vy) <= 4.5 * max(ud, vd):
+                    visited[v] = True
+                    stack.append(v)
+        clusters.append(comp)
+
+    for comp in sorted(clusters, key=len, reverse=True):
+        if len(comp) != 6:
+            continue
+        arr = np.array(sorted(comp, key=lambda c: c[1]), dtype=float).reshape(3, 2, 4)
+        arr = np.array([row[row[:, 0].argsort()] for row in arr], dtype=float)
+        x, y, d = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        sizes = np.sort(d.ravel())
+        if sizes[0] <= 0:
+            continue
+        cut = 1 + int(np.argmax(sizes[1:] / sizes[:-1]))
+        low, high = sizes[:cut], sizes[cut:]
+        if high[0] < 1.38 * low[-1] or low[-1] > 1.40 * low[0] or high[-1] > 1.40 * high[0]:
+            continue
+        active = d >= high[0]
+        if not 1 <= int(active.sum()) <= 5 or not _english_cell(active):
+            continue
+        d_big = float(np.median(high))
+        row_vecs = np.stack([x[:, 1] - x[:, 0], y[:, 1] - y[:, 0]], axis=1)
+        col_vecs = np.stack([(x[1:, :] - x[:-1, :]).ravel(), (y[1:, :] - y[:-1, :]).ravel()], axis=1)
+        row_lens = np.linalg.norm(row_vecs, axis=1)
+        col_lens = np.linalg.norm(col_vecs, axis=1)
+        mean_row = row_vecs.mean(axis=0)
+        mean_col = col_vecs.mean(axis=0)
+        l_row = float(np.linalg.norm(mean_row))
+        l_col = float(np.linalg.norm(mean_col))
+        if min(l_row, l_col) < 0.90 * d_big or max(l_row, l_col) > 3.6 * d_big:
+            continue
+        if not 0.65 * l_row <= l_col <= 1.55 * l_row:
+            continue
+        if row_lens.max() > 1.35 * row_lens.min() or col_lens.max() > 1.35 * col_lens.min():
+            continue
+        if abs(mean_row[1]) > 0.35 * abs(mean_row[0]) or abs(mean_col[0]) > 0.35 * abs(mean_col[1]):
+            continue
+        cos_ang = abs(float(np.dot(mean_row, mean_col))) / (l_row * l_col)
+        if cos_ang > 0.25:
+            continue
+        return active
+    return None
+
+
 def _extract_grid_from_mask(binary_mask, delta, w, h, pad, peak, allow_hollow_placeholders=False, require_six_lattice=False):
     fg_frac = float(binary_mask[pad:-pad, pad:-pad].mean())
     if not 0.0003 <= fg_frac <= 0.35:
@@ -604,6 +671,10 @@ def _extract_grid_from_mask(binary_mask, delta, w, h, pad, peak, allow_hollow_pl
         lattice = _fit_six_circle_lattice(circles)
         if lattice is not None:
             return lattice
+    if allow_hollow_placeholders and not hollow_rings and len(dots) >= 6:
+        size_lat = _fit_six_circle_size_lattice(dots)
+        if size_lat is not None:
+            return size_lat
     if require_six_lattice:
         return None
 
@@ -770,23 +841,49 @@ def _robust_cell_fallback(image):
     inner = gray[pad:-pad, pad:-pad]
     chroma_inner = np.ptp(arr[pad:-pad, pad:-pad], axis=2)
 
-    # 路径 A：暗底（黑板/深绿黑板/夜间截屏）或亮底（白纸/带空心占位圈图）的灰度对比提取；
+    # 路径 A：暗底（黑板/深绿黑板/夜间截屏）或亮底（白纸/暖光纸卡/带空心或大小占位点图）的灰度对比提取；
     # 用彩度 MAD（中位数绝对偏差）衡量底色均匀度，避免紧裁切黑板上白色粉笔占比偏高时拉高整图彩度标准差。
     chroma_med = float(np.median(chroma_inner))
     chroma_mad = float(np.median(np.abs(chroma_inner - chroma_med)))
     if float(chroma_inner.mean()) <= 95.0 and chroma_mad <= 18.0 and float(chroma_inner.std()) <= 38.0:
-        bg = float(np.median(inner))
-        mad = float(np.median(np.abs(inner - bg)))
+        bg_med = float(np.median(inner))
+        mad = float(np.median(np.abs(inner - bg_med)))
         sigma = max(1.4826 * mad, 3.0)
+        bg = bg_med
+        p80 = float(np.percentile(inner, 80))
+        p01 = float(np.percentile(inner, 1))
+        # 暖黄光拍摄的米色纸卡（如电视实拍带框盲文表）中位数偏暗（115–150），但高分位亮底清晰且黑点反差大，按亮底处理。
+        if 105.0 <= bg <= 150.0 and p80 >= 150.0 and (p80 - p01) >= 60.0:
+            bg = p80
         if bg < 105.0 or bg > 150.0:
             is_bright = bg > 150.0
             delta = (bg - gray) if is_bright else (gray - bg)
             peak = float(np.percentile(delta[pad:-pad, pad:-pad], 99.99))
             if peak >= 18.0:
                 if is_bright:
-                    # 亮底优先保留空心环结构，先用较敏阈值检测完整的 6 圆点阵（含浅灰占位圈），再试标准阈值。
-                    for factor in (0.16, 0.35):
-                        thresh = max(12.0, 4.5 * sigma, factor * peak)
+                    # 实体压纹凸点纸（白底浮雕盲文）：同一点同时存在亮顶高光与暗底阴影，优先合并双极灰度差还原整圆，避免单侧暗影漏点。
+                    pk_light = float(np.percentile((gray - bg)[pad:-pad, pad:-pad], 99.9))
+                    pk_dark = float(np.percentile((bg - gray)[pad:-pad, pad:-pad], 99.9))
+                    if (
+                        150.0 <= bg <= 235.0
+                        and mad <= 3.5
+                        and 14.0 <= pk_dark <= 65.0
+                        and 14.0 <= pk_light <= 65.0
+                        and 0.45 <= pk_light / pk_dark <= 2.20
+                    ):
+                        abs_d = np.abs(gray - bg)
+                        pk_abs = float(np.percentile(abs_d[pad:-pad, pad:-pad], 99.9))
+                        th_emb = max(7.5, 3.2 * max(1.4826 * mad, 2.0), 0.28 * pk_abs)
+                        m_emb = ndimage.binary_closing(
+                            abs_d > th_emb, structure=np.ones((5, 3)), iterations=2
+                        )
+                        m_emb = ndimage.binary_fill_holes(_strip_grid_lines(m_emb))
+                        active = _extract_grid_from_mask(m_emb, abs_d, w, h, pad, pk_abs)
+                        if active is not None:
+                            return _render_cell(active)
+                    # 亮底优先保留空心环与大小点结构，先用较敏阈值检测完整 6 圆点阵，再试标准阈值。
+                    for factor in (0.16, 0.25, 0.35):
+                        thresh = max(12.0, min(4.5 * sigma, 0.45 * peak), factor * peak)
                         mask = _strip_grid_lines(delta > thresh)
                         active = _extract_grid_from_mask(
                             mask, delta, w, h, pad, peak, allow_hollow_placeholders=True
