@@ -345,7 +345,7 @@ class BrailleDemoApp:
             self.text(1242,274,'置信度较低，请核对',21,True,'e')
         self.text(560,274,f"推理耗时 {r['latency_ms']:.1f} ms      设备 {self.predictor.device}",22)
         self.line(560,304,1244,304)
-        self.text(560,339,'候选字母概率 · 已提取六点阵' if r.get('card') else '候选字母概率',24,True)
+        self.text(560,339,'候选字母概率',24,True)
         for j,item in enumerate(r['top_k']):
             y=391+j*52
             self.text(560,y,item['letter_upper'],26,True)
